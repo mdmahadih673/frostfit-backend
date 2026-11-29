@@ -819,7 +819,8 @@ app.patch("/api/seller/orders", async (req, res) => {
             setFields["returnRequest.updatedAt"] = new Date();
         }
         if (typeof normalizedTrackingUrl === "string") setFields.trackingUrl = normalizedTrackingUrl;
-        const filterWithReturn = returnStatus === undefined ? filter : { ...filter, "returnRequest.status": "requested" };
+        const allowedReturnStatus = returnStatus === "refunded" ? "approved" : "requested";
+        const filterWithReturn = returnStatus === undefined ? filter : { ...filter, "returnRequest.status": allowedReturnStatus };
         const update = { $set: setFields };
         if (normalizedTrackingUrl === null) update.$unset = { trackingUrl: "" };
         const result = await customerOrders.updateOne(filterWithReturn, update);
