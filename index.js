@@ -85,6 +85,10 @@ function profileUserFilter(customerId) {
     return { $or: alternatives };
 }
 
+async function isActiveSeller(sellerId) {
+    return Boolean(await users.findOne({ ...profileUserFilter(sellerId), role: "seller", sellerStatus: { $ne: "suspended" } }, { projection: { _id: 1 } }));
+}
+
 function escapeRegex(value) {
     return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -376,6 +380,7 @@ app.post("/seller-products", async (req, res) => {
     delete newProduct._id;
 
     try {
+        if (!await isActiveSeller(newProduct.sellerId)) return res.status(403).json({ message: "This seller account is suspended or unavailable." });
         const result = await sellerProducts.insertOne(newProduct);
         return res.status(201).json({
             message: "Seller product created successfully.",
@@ -442,6 +447,104 @@ app.patch("/admin/seller-products/:productId/review", requireAdminId, async (req
     } catch (err) {
         console.error("Failed to review product:", err);
         return res.status(500).json({ message: "Failed to review product." });
+    }
+});
+
+app.get("/admin/sellers", requireAdminId, async (_req, res) => {
+    try {
+        const sellerAccounts = await users.find(
+            { role: "seller" },
+            { projection: { id: 1, name: 1, email: 1, phone: 1, image: 1, sellerStatus: 1, createdAt: 1 } },
+        ).sort({ createdAt: -1 }).toArray();
+        const sellerIds = sellerAccounts.map((seller) => String(seller.id ?? seller._id));
+        const products = sellerIds.length ? await sellerProducts.find({ sellerId: { $in: sellerIds } }).toArray() : [];
+        const productStats = new Map(sellerIds.map((id) => [id, { totalProducts: 0, activeProducts: 0, pendingProducts: 0, suspendedProducts: 0, rejectedProducts: 0, productIds: [], lastActivityAt: null }]));
+        for (const product of products) {
+            const stats = productStats.get(String(product.sellerId));
+            if (!stats) continue;
+            stats.totalProducts += 1;
+            stats.productIds.push(String(product._id));
+            if (product.status === "active") stats.activeProducts += 1;
+            else if (product.status === "pending") stats.pendingProducts += 1;
+            else if (product.status === "suspended") stats.suspendedProducts += 1;
+            else if (product.status === "rejected") stats.rejectedProducts += 1;
+            if (product.createdAt && (!stats.lastActivityAt || new Date(product.createdAt) > new Date(stats.lastActivityAt))) stats.lastActivityAt = product.createdAt;
+        }
+        const allProductIds = [...productStats.values()].flatMap((stats) => stats.productIds);
+        const orders = allProductIds.length ? await customerOrders.find(
+            { "items.productId": { $in: allProductIds } },
+            { projection: { items: 1, status: 1, createdAt: 1 } },
+        ).toArray() : [];
+        const orderStats = new Map(sellerIds.map((id) => [id, { orderCount: 0, salesTotal: 0, lastActivityAt: productStats.get(id)?.lastActivityAt ?? null }]));
+        const sellerForProduct = new Map(products.map((product) => [String(product._id), String(product.sellerId)]));
+        for (const order of orders) {
+            if (["cancelled", "rejected"].includes(String(order.status ?? "").toLowerCase())) continue;
+            const perSeller = new Map();
+            for (const item of Array.isArray(order.items) ? order.items : []) {
+                const sellerId = sellerForProduct.get(String(item.productId));
+                if (!sellerId) continue;
+                perSeller.set(sellerId, (perSeller.get(sellerId) ?? 0) + Number(item.unitPrice ?? 0) * Number(item.quantity ?? 1));
+            }
+            for (const [sellerId, total] of perSeller) {
+                const stats = orderStats.get(sellerId);
+                if (!stats) continue;
+                stats.orderCount += 1;
+                stats.salesTotal += total;
+                if (order.createdAt && (!stats.lastActivityAt || new Date(order.createdAt) > new Date(stats.lastActivityAt))) stats.lastActivityAt = order.createdAt;
+            }
+        }
+        const result = sellerAccounts.map((seller) => {
+            const id = String(seller.id ?? seller._id);
+            return {
+                id,
+                name: String(seller.name ?? ""),
+                email: String(seller.email ?? ""),
+                phone: String(seller.phone ?? ""),
+                image: typeof seller.image === "string" ? seller.image : "",
+                status: seller.sellerStatus === "suspended" ? "suspended" : "active",
+                createdAt: seller.createdAt ?? null,
+                ...(() => {
+                    const stats = productStats.get(id);
+                    return stats ? {
+                        totalProducts: stats.totalProducts,
+                        activeProducts: stats.activeProducts,
+                        pendingProducts: stats.pendingProducts,
+                        suspendedProducts: stats.suspendedProducts,
+                        rejectedProducts: stats.rejectedProducts,
+                    } : { totalProducts: 0, activeProducts: 0, pendingProducts: 0, suspendedProducts: 0, rejectedProducts: 0 };
+                })(),
+                ...(orderStats.get(id) ?? { orderCount: 0, salesTotal: 0, lastActivityAt: null }),
+            };
+        });
+        return res.status(200).json({ sellers: result });
+    } catch (err) {
+        console.error("Failed to fetch seller management data:", err);
+        return res.status(500).json({ message: "Failed to load seller management data." });
+    }
+});
+
+app.patch("/admin/sellers/:sellerId/status", requireAdminId, async (req, res) => {
+    const sellerId = req.params.sellerId?.trim();
+    const status = typeof req.body?.status === "string" ? req.body.status.trim() : "";
+    if (!sellerId) return res.status(400).json({ message: "A valid sellerId is required." });
+    if (!["active", "suspended"].includes(status)) return res.status(400).json({ message: "Status must be active or suspended." });
+    try {
+        const filter = { ...profileUserFilter(sellerId), role: "seller" };
+        const seller = await users.findOne(filter);
+        if (!seller) return res.status(404).json({ message: "Seller not found." });
+        const id = String(seller.id ?? seller._id);
+        const now = new Date();
+        await users.updateOne(filter, { $set: { sellerStatus: status, updatedAt: now } });
+        if (status === "suspended") {
+            await Promise.all([
+                sellerProducts.updateMany({ sellerId: id, status: "active" }, { $set: { status: "suspended", reviewReason: "Seller account suspended by an administrator.", updatedAt: now } }),
+                authSessions.deleteMany({ userId: id }),
+            ]);
+        }
+        return res.status(200).json({ message: status === "suspended" ? "Seller suspended. Active listings are hidden pending review." : "Seller account reactivated. Suspended listings remain hidden until reviewed.", seller: { id, status } });
+    } catch (err) {
+        console.error("Failed to change seller status:", err);
+        return res.status(500).json({ message: "Failed to update seller status." });
     }
 });
 
@@ -570,6 +673,7 @@ app.get("/seller-products/:sellerId", async (req, res) => {
     }
 
     try {
+        if (!await isActiveSeller(sellerId)) return res.status(403).json({ message: "This seller account is suspended or unavailable." });
         const products = await sellerProducts
             .find({ sellerId })
             .sort({ createdAt: -1 })
@@ -595,6 +699,7 @@ app.delete("/seller-products/:productId", async (req, res) => {
     }
 
     try {
+        if (!await isActiveSeller(sellerId)) return res.status(403).json({ message: "This seller account is suspended or unavailable." });
         const result = await sellerProducts.deleteOne({
             _id: new ObjectId(productId),
             sellerId,
@@ -632,6 +737,7 @@ app.patch("/seller-products/:productId", async (req, res) => {
     }
 
     try {
+        if (!await isActiveSeller(sellerId.trim())) return res.status(403).json({ message: "This seller account is suspended or unavailable." });
         const existing = await sellerProducts.findOne({ _id: new ObjectId(productId), sellerId: sellerId.trim() });
         if (!existing) return res.status(404).json({ message: "Product not found." });
         const setUpdates = { ...updates, updatedAt: new Date() };
@@ -719,6 +825,7 @@ app.get("/api/seller/orders", async (req, res) => {
     const sellerId = req.get("x-seller-id")?.trim();
     if (!sellerId) return res.status(401).json({ message: "Seller ID required." });
     try {
+        if (!await isActiveSeller(sellerId)) return res.status(403).json({ message: "This seller account is suspended or unavailable." });
         const sellerItems = await sellerProducts.find({ sellerId }, { projection: { _id: 1 } }).toArray();
         const productIds = sellerItems.map(({ _id }) => String(_id));
         if (!productIds.length) return res.status(200).json({ orders: [] });
@@ -751,6 +858,7 @@ app.get("/api/seller/reviews", async (req, res) => {
     const sellerId = req.get("x-seller-id")?.trim();
     if (!sellerId) return res.status(401).json({ message: "Seller ID required." });
     try {
+        if (!await isActiveSeller(sellerId)) return res.status(403).json({ message: "This seller account is suspended or unavailable." });
         const products = await sellerProducts.find({ sellerId }, { projection: { _id: 1, name: 1, images: 1 } }).toArray();
         if (!products.length) return res.status(200).json({ reviews: [], reviewCount: 0, averageRating: 0 });
         const productIds = products.map((product) => String(product._id));
@@ -803,6 +911,7 @@ app.patch("/api/seller/orders", async (req, res) => {
     }
 
     try {
+        if (!await isActiveSeller(sellerId)) return res.status(403).json({ message: "This seller account is suspended or unavailable." });
         const sellerItems = await sellerProducts.find({ sellerId }, { projection: { _id: 1 } }).toArray();
         const productIds = sellerItems.map(({ _id }) => String(_id));
         if (!productIds.length) return res.status(404).json({ message: "No products found for this seller." });
