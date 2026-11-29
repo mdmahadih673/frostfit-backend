@@ -543,7 +543,7 @@ app.patch("/api/customer/profile", requireCustomerId, async (req, res) => {
 app.get("/admin/seller-product-plan", requireAdminId, async (_req, res) => {
     try {
         const plan = await getSellerProductPlan();
-        return res.status(200).json({ ...plan, stripeConfigured: Boolean(stripe && process.env.STRIPE_WEBHOOK_SECRET) });
+        return res.status(200).json({ ...plan, stripeConfigured: Boolean(stripe) });
     } catch (err) {
         console.error("Failed to read seller product plan:", err);
         return res.status(500).json({ message: "Failed to load seller product plan." });
@@ -560,7 +560,7 @@ app.patch("/admin/seller-product-plan", requireAdminId, async (req, res) => {
     try {
         const settings = { _id: defaultSellerProductPlan._id, freeProductLimit: 5, upgradeAmount, currency, updatedAt: new Date(), updatedBy: req.adminId };
         await siteSettings.updateOne({ _id: settings._id }, { $set: settings }, { upsert: true });
-        return res.status(200).json({ ...settings, stripeConfigured: Boolean(stripe && process.env.STRIPE_WEBHOOK_SECRET) });
+        return res.status(200).json({ ...settings, stripeConfigured: Boolean(stripe) });
     } catch (err) {
         console.error("Failed to update seller product plan:", err);
         return res.status(500).json({ message: "Failed to save seller product plan." });
@@ -580,7 +580,7 @@ app.get("/api/seller/product-plan", requireActiveSeller, async (req, res) => {
             productCount,
             hasUnlimited,
             remaining: hasUnlimited ? null : Math.max(0, plan.freeProductLimit - productCount),
-            checkoutEnabled: Boolean(stripe && process.env.STRIPE_WEBHOOK_SECRET),
+            checkoutEnabled: Boolean(stripe),
         });
     } catch (err) {
         console.error("Failed to load seller product plan:", err);
@@ -589,9 +589,7 @@ app.get("/api/seller/product-plan", requireActiveSeller, async (req, res) => {
 });
 
 app.post("/api/seller/product-plan/checkout", requireActiveSeller, async (req, res) => {
-    if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET) {
-        return res.status(503).json({ message: "Stripe Checkout is not configured on the server." });
-    }
+    if (!stripe) return res.status(503).json({ message: "Set STRIPE_SECRET_KEY or STRIP_SECRET_KEY in the backend environment to enable Checkout." });
     try {
         const [seller, plan] = await Promise.all([
             users.findOne(profileUserFilter(req.sellerId)),
@@ -633,7 +631,7 @@ app.post("/api/seller/product-plan/checkout", requireActiveSeller, async (req, r
             metadata: { sellerId: req.sellerId, upgradeType: "unlimited_products" },
             client_reference_id: req.sellerId,
             ...(typeof seller.email === "string" ? { customer_email: seller.email } : {}),
-            success_url: `${appUrl}/dashboard/products/new?upgrade=success`,
+            success_url: `${appUrl}/dashboard/products/new?upgrade=success&session_id={CHECKOUT_SESSION_ID}`,
             cancel_url: `${appUrl}/dashboard/products/new?upgrade=cancelled`,
         });
         await users.updateOne(profileUserFilter(req.sellerId), { $set: {
@@ -645,6 +643,54 @@ app.post("/api/seller/product-plan/checkout", requireActiveSeller, async (req, r
     } catch (err) {
         console.error("Failed to create seller plan checkout:", err);
         return res.status(500).json({ message: "Could not start Stripe Checkout." });
+    }
+});
+
+async function fulfillSellerProductUpgrade(session) {
+    if (session.payment_status !== "paid" || session.mode !== "payment" || session.metadata?.upgradeType !== "unlimited_products") return false;
+    const sellerId = session.metadata?.sellerId;
+    if (!sellerId || session.client_reference_id !== sellerId) throw new Error("Invalid seller reference.");
+    const seller = await users.findOne({ ...profileUserFilter(sellerId), role: "seller" });
+    if (!seller) throw new Error("Seller account not found.");
+    const alreadyApplied = await sellerProductUpgrades.findOne({ _id: session.id });
+    if (alreadyApplied) return true;
+    if (seller.sellerProductCheckoutSessionId !== session.id) throw new Error("Checkout session does not match the seller's pending upgrade.");
+    const expectedAmount = Math.round(Number(seller.sellerProductCheckoutAmount) * 100);
+    if (session.amount_total !== expectedAmount || session.currency !== seller.sellerProductCheckoutCurrency) throw new Error("Payment amount does not match the pending upgrade.");
+    const paidAt = new Date();
+    await sellerProductUpgrades.updateOne({ _id: session.id }, { $setOnInsert: {
+        sellerId,
+        amount: session.amount_total / 100,
+        currency: session.currency,
+        stripeSessionId: session.id,
+        paidAt,
+    } }, { upsert: true });
+    await users.updateOne(profileUserFilter(sellerId), {
+        $set: { sellerProductUnlimited: true, sellerProductUpgradePaidAt: paidAt, sellerProductUpgradeSessionId: session.id },
+        $unset: { sellerProductCheckoutSessionId: "", sellerProductCheckoutAmount: "", sellerProductCheckoutCurrency: "" },
+    });
+    return true;
+}
+
+app.get("/api/seller/product-plan/verify-checkout", requireActiveSeller, async (req, res) => {
+    const sessionId = typeof req.query.session_id === "string" ? req.query.session_id : "";
+    if (!sessionId) return res.status(400).json({ message: "Checkout session ID is required." });
+    if (!stripe) return res.status(503).json({ message: "Stripe is not configured on the server." });
+    try {
+        const seller = await users.findOne(profileUserFilter(req.sellerId), { projection: { sellerProductCheckoutSessionId: 1, sellerProductUpgradeSessionId: 1 } });
+        if (seller?.sellerProductCheckoutSessionId !== sessionId && seller?.sellerProductUpgradeSessionId !== sessionId) {
+            return res.status(404).json({ message: "This checkout session does not belong to your seller account." });
+        }
+        const session = await stripe.checkout.sessions.retrieve(sessionId);
+        if (session.metadata?.sellerId !== req.sellerId || session.client_reference_id !== req.sellerId) {
+            return res.status(403).json({ message: "Checkout session seller could not be verified." });
+        }
+        const verified = await fulfillSellerProductUpgrade(session);
+        if (!verified) return res.status(409).json({ message: "Payment is still processing. Refresh this page shortly." });
+        return res.status(200).json({ verified: true });
+    } catch (err) {
+        console.error("Failed to verify seller checkout:", err);
+        return res.status(500).json({ message: err instanceof Error ? err.message : "Could not verify payment." });
     }
 });
 
@@ -662,35 +708,8 @@ app.post("/stripe/webhook", async (req, res) => {
     if (!["checkout.session.completed", "checkout.session.async_payment_succeeded"].includes(event.type)) return res.status(200).json({ received: true });
 
     const session = event.data.object;
-    if (session.payment_status !== "paid" || session.mode !== "payment" || session.metadata?.upgradeType !== "unlimited_products") {
-        return res.status(200).json({ received: true });
-    }
-    const sellerId = session.metadata?.sellerId;
-    if (!sellerId || session.client_reference_id !== sellerId) return res.status(400).send("Invalid seller reference.");
     try {
-        const seller = await users.findOne({ ...profileUserFilter(sellerId), role: "seller" });
-        if (!seller) return res.status(400).send("Seller account not found.");
-        if (seller.sellerProductCheckoutSessionId !== session.id) {
-            const alreadyApplied = await sellerProductUpgrades.findOne({ _id: session.id });
-            if (alreadyApplied) return res.status(200).json({ received: true });
-            return res.status(400).send("Checkout session does not match the seller's pending upgrade.");
-        }
-        const expectedAmount = Math.round(Number(seller.sellerProductCheckoutAmount) * 100);
-        const expectedCurrency = seller.sellerProductCheckoutCurrency;
-        if (session.amount_total !== expectedAmount || session.currency !== expectedCurrency) return res.status(400).send("Payment amount does not match the pending upgrade.");
-
-        const paidAt = new Date();
-        await sellerProductUpgrades.updateOne({ _id: session.id }, { $setOnInsert: {
-            sellerId,
-            amount: session.amount_total / 100,
-            currency: session.currency,
-            stripeSessionId: session.id,
-            paidAt,
-        } }, { upsert: true });
-        await users.updateOne(profileUserFilter(sellerId), {
-            $set: { sellerProductUnlimited: true, sellerProductUpgradePaidAt: paidAt, sellerProductUpgradeSessionId: session.id },
-            $unset: { sellerProductCheckoutSessionId: "", sellerProductCheckoutAmount: "", sellerProductCheckoutCurrency: "" },
-        });
+        await fulfillSellerProductUpgrade(session);
         return res.status(200).json({ received: true });
     } catch (err) {
         console.error("Failed to fulfill seller product upgrade:", err);
