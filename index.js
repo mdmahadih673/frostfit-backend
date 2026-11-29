@@ -747,6 +747,37 @@ app.get("/api/seller/orders", async (req, res) => {
     }
 });
 
+app.get("/api/seller/reviews", async (req, res) => {
+    const sellerId = req.get("x-seller-id")?.trim();
+    if (!sellerId) return res.status(401).json({ message: "Seller ID required." });
+    try {
+        const products = await sellerProducts.find({ sellerId }, { projection: { _id: 1, name: 1, images: 1 } }).toArray();
+        if (!products.length) return res.status(200).json({ reviews: [], reviewCount: 0, averageRating: 0 });
+        const productIds = products.map((product) => String(product._id));
+        const productById = new Map(products.map((product) => [String(product._id), product]));
+        const reviews = await productReviews.find({ productId: { $in: productIds } }).sort({ updatedAt: -1 }).toArray();
+        const safeReviews = reviews.map((review) => {
+            const product = productById.get(String(review.productId));
+            return {
+                _id: String(review._id),
+                productId: String(review.productId),
+                productName: String(product?.name ?? "Product"),
+                productThumbnail: typeof product?.images?.thumbnail === "string" ? product.images.thumbnail : "",
+                customerName: String(review.customerName ?? "Customer"),
+                rating: Number(review.rating) || 0,
+                comment: String(review.comment ?? ""),
+                createdAt: review.createdAt ?? review.updatedAt ?? null,
+                updatedAt: review.updatedAt ?? null,
+            };
+        });
+        const averageRating = safeReviews.length ? safeReviews.reduce((sum, review) => sum + review.rating, 0) / safeReviews.length : 0;
+        return res.status(200).json({ reviews: safeReviews, reviewCount: safeReviews.length, averageRating });
+    } catch (err) {
+        console.error("Failed to fetch seller reviews:", err);
+        return res.status(500).json({ message: "Failed to load seller reviews." });
+    }
+});
+
 app.patch("/api/seller/orders", async (req, res) => {
     const sellerId = req.get("x-seller-id")?.trim();
     if (!sellerId) return res.status(401).json({ message: "Seller ID required." });
