@@ -607,6 +607,70 @@ app.delete("/admin/reviews/:reviewId", requireAdminId, async (req, res) => {
     }
 });
 
+app.get("/admin/analytics", requireAdminId, async (req, res) => {
+    const fromValue = typeof req.query.from === "string" ? req.query.from : "";
+    const toValue = typeof req.query.to === "string" ? req.query.to : "";
+    const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+    if (!datePattern.test(fromValue) || !datePattern.test(toValue)) return res.status(400).json({ message: "Choose a valid start and end date." });
+    const startDate = new Date(`${fromValue}T00:00:00.000Z`);
+    const endDate = new Date(`${toValue}T00:00:00.000Z`);
+    if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime()) || startDate.toISOString().slice(0, 10) !== fromValue || endDate.toISOString().slice(0, 10) !== toValue || endDate < startDate) {
+        return res.status(400).json({ message: "Choose a valid date range." });
+    }
+    const dayCount = Math.floor((endDate.getTime() - startDate.getTime()) / 86400000) + 1;
+    if (dayCount > 366) return res.status(400).json({ message: "Date range cannot exceed 366 days." });
+    const exclusiveEnd = new Date(endDate.getTime() + 86400000);
+    const rangeFilter = (field) => ({ $or: [
+        { [field]: { $gte: startDate, $lt: exclusiveEnd } },
+        { [field]: { $gte: fromValue, $lt: exclusiveEnd.toISOString().slice(0, 10) } },
+    ] });
+
+    try {
+        const [orders, newCustomers, newSellers] = await Promise.all([
+            customerOrders.find(rangeFilter("createdAt"), { projection: { totalAmount: 1, status: 1, createdAt: 1 } }).toArray(),
+            users.find({ role: "customer", ...rangeFilter("createdAt") }, { projection: { createdAt: 1 } }).toArray(),
+            users.find({ role: "seller", ...rangeFilter("createdAt") }, { projection: { createdAt: 1 } }).toArray(),
+        ]);
+        const daily = Array.from({ length: dayCount }, (_, index) => {
+            const date = new Date(startDate.getTime() + index * 86400000).toISOString().slice(0, 10);
+            return { date, sales: 0, orders: 0, customers: 0, sellers: 0 };
+        });
+        const dailyByDate = new Map(daily.map((item) => [item.date, item]));
+        const dayFor = (value) => {
+            const date = value instanceof Date ? value : new Date(value);
+            return Number.isNaN(date.getTime()) ? null : dailyByDate.get(date.toISOString().slice(0, 10)) ?? null;
+        };
+        for (const order of orders) {
+            const day = dayFor(order.createdAt);
+            if (!day) continue;
+            day.orders += 1;
+            if (!["cancelled", "rejected"].includes(String(order.status ?? "").toLowerCase())) day.sales += Number(order.totalAmount) || 0;
+        }
+        for (const customer of newCustomers) {
+            const day = dayFor(customer.createdAt);
+            if (day) day.customers += 1;
+        }
+        for (const seller of newSellers) {
+            const day = dayFor(seller.createdAt);
+            if (day) day.sellers += 1;
+        }
+        return res.status(200).json({
+            from: fromValue,
+            to: toValue,
+            totals: {
+                sales: daily.reduce((sum, item) => sum + item.sales, 0),
+                orders: daily.reduce((sum, item) => sum + item.orders, 0),
+                customers: daily.reduce((sum, item) => sum + item.customers, 0),
+                sellers: daily.reduce((sum, item) => sum + item.sellers, 0),
+            },
+            daily,
+        });
+    } catch (err) {
+        console.error("Failed to fetch platform analytics:", err);
+        return res.status(500).json({ message: "Failed to load platform analytics." });
+    }
+});
+
 app.get("/admin/users", requireAdminId, async (_req, res) => {
     try {
         const accountUsers = await users.find({}).sort({ createdAt: -1 }).toArray();
