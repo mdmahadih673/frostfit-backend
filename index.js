@@ -3,6 +3,7 @@ import { MongoClient, ObjectId } from "mongodb";
 import { randomBytes, scrypt as scryptCallback } from "node:crypto";
 import { promisify } from "node:util";
 import cors from "cors";
+import Stripe from "stripe";
 import 'dotenv/config'
 
 
@@ -12,7 +13,7 @@ const scrypt = promisify(scryptCallback);
 
 app.use(cors());
 app.use("/admin/site-settings/homepage-hero/upload", express.json({ limit: "7mb" }));
-app.use(express.json());
+app.use(express.json({ verify: (req, _res, buffer) => { req.rawBody = Buffer.from(buffer); } }));
 
 const client = new MongoClient(process.env.MONGODB_URL);
 
@@ -40,6 +41,20 @@ const siteSettings = database.collection("siteSettings");
 const adminActivityLogs = database.collection("adminActivityLogs");
 const sellerStoreSettings = database.collection("sellerStoreSettings");
 const sellerPayoutRequests = database.collection("sellerPayoutRequests");
+const sellerProductUpgrades = database.collection("sellerProductUpgrades");
+
+const stripeSecretKey = process.env.STRIPE_SECRET_KEY || process.env.STRIP_SECRET_KEY;
+const stripe = stripeSecretKey ? new Stripe(stripeSecretKey) : null;
+const defaultSellerProductPlan = { _id: "sellerProductPlan", freeProductLimit: 5, upgradeAmount: 500, currency: "bdt" };
+
+async function getSellerProductPlan() {
+    const saved = await siteSettings.findOne({ _id: "sellerProductPlan" });
+    return {
+        freeProductLimit: 5,
+        upgradeAmount: Number(saved?.upgradeAmount) || defaultSellerProductPlan.upgradeAmount,
+        currency: saved?.currency === "usd" ? "usd" : "bdt",
+    };
+}
 
 function requireCustomerId(req, res, next) {
     const customerId = req.get("x-customer-id")?.trim();
@@ -525,6 +540,164 @@ app.patch("/api/customer/profile", requireCustomerId, async (req, res) => {
     }
 });
 
+app.get("/admin/seller-product-plan", requireAdminId, async (_req, res) => {
+    try {
+        const plan = await getSellerProductPlan();
+        return res.status(200).json({ ...plan, stripeConfigured: Boolean(stripe && process.env.STRIPE_WEBHOOK_SECRET) });
+    } catch (err) {
+        console.error("Failed to read seller product plan:", err);
+        return res.status(500).json({ message: "Failed to load seller product plan." });
+    }
+});
+
+app.patch("/admin/seller-product-plan", requireAdminId, async (req, res) => {
+    const upgradeAmount = Number(req.body?.upgradeAmount);
+    const currency = typeof req.body?.currency === "string" ? req.body.currency.toLowerCase() : "";
+    if (!Number.isFinite(upgradeAmount) || upgradeAmount < 1 || upgradeAmount > 1000000 || Math.round(upgradeAmount * 100) !== upgradeAmount * 100) {
+        return res.status(400).json({ message: "Upgrade fee must be between 1 and 1,000,000 with up to two decimal places." });
+    }
+    if (!["bdt", "usd"].includes(currency)) return res.status(400).json({ message: "Currency must be BDT or USD." });
+    try {
+        const settings = { _id: defaultSellerProductPlan._id, freeProductLimit: 5, upgradeAmount, currency, updatedAt: new Date(), updatedBy: req.adminId };
+        await siteSettings.updateOne({ _id: settings._id }, { $set: settings }, { upsert: true });
+        return res.status(200).json({ ...settings, stripeConfigured: Boolean(stripe && process.env.STRIPE_WEBHOOK_SECRET) });
+    } catch (err) {
+        console.error("Failed to update seller product plan:", err);
+        return res.status(500).json({ message: "Failed to save seller product plan." });
+    }
+});
+
+app.get("/api/seller/product-plan", requireActiveSeller, async (req, res) => {
+    try {
+        const [seller, productCount, plan] = await Promise.all([
+            users.findOne(profileUserFilter(req.sellerId), { projection: { sellerProductUnlimited: 1 } }),
+            sellerProducts.countDocuments({ sellerId: req.sellerId }),
+            getSellerProductPlan(),
+        ]);
+        const hasUnlimited = Boolean(seller?.sellerProductUnlimited);
+        return res.status(200).json({
+            ...plan,
+            productCount,
+            hasUnlimited,
+            remaining: hasUnlimited ? null : Math.max(0, plan.freeProductLimit - productCount),
+            checkoutEnabled: Boolean(stripe && process.env.STRIPE_WEBHOOK_SECRET),
+        });
+    } catch (err) {
+        console.error("Failed to load seller product plan:", err);
+        return res.status(500).json({ message: "Failed to load product plan." });
+    }
+});
+
+app.post("/api/seller/product-plan/checkout", requireActiveSeller, async (req, res) => {
+    if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET) {
+        return res.status(503).json({ message: "Stripe Checkout is not configured on the server." });
+    }
+    try {
+        const [seller, plan] = await Promise.all([
+            users.findOne(profileUserFilter(req.sellerId)),
+            getSellerProductPlan(),
+        ]);
+        if (!seller) return res.status(404).json({ message: "Seller account not found." });
+        if (seller.sellerProductUnlimited) return res.status(409).json({ message: "This seller already has unlimited product access." });
+
+        const existingSessionId = seller.sellerProductCheckoutSessionId;
+        if (existingSessionId) {
+            try {
+                const existingSession = await stripe.checkout.sessions.retrieve(existingSessionId);
+                if (existingSession.status === "open" && existingSession.url
+                    && seller.sellerProductCheckoutAmount === plan.upgradeAmount
+                    && seller.sellerProductCheckoutCurrency === plan.currency) {
+                    return res.status(200).json({ url: existingSession.url });
+                }
+                if (existingSession.status === "complete") return res.status(409).json({ message: "Payment is being confirmed. Refresh this page in a few seconds." });
+                if (existingSession.status === "open") await stripe.checkout.sessions.expire(existingSessionId);
+            } catch (lookupError) {
+                console.warn("Unable to reuse prior Stripe checkout session:", lookupError.message);
+            }
+        }
+
+        const appUrl = (process.env.FRONTEND_URL || "http://localhost:3000").replace(/\/$/, "");
+        const session = await stripe.checkout.sessions.create({
+            mode: "payment",
+            line_items: [{
+                quantity: 1,
+                price_data: {
+                    currency: plan.currency,
+                    unit_amount: Math.round(plan.upgradeAmount * 100),
+                    product_data: {
+                        name: "FrostFit unlimited product plan",
+                        description: "One-time payment for unlimited seller product listings",
+                    },
+                },
+            }],
+            metadata: { sellerId: req.sellerId, upgradeType: "unlimited_products" },
+            client_reference_id: req.sellerId,
+            ...(typeof seller.email === "string" ? { customer_email: seller.email } : {}),
+            success_url: `${appUrl}/dashboard/products/new?upgrade=success`,
+            cancel_url: `${appUrl}/dashboard/products/new?upgrade=cancelled`,
+        });
+        await users.updateOne(profileUserFilter(req.sellerId), { $set: {
+            sellerProductCheckoutSessionId: session.id,
+            sellerProductCheckoutAmount: plan.upgradeAmount,
+            sellerProductCheckoutCurrency: plan.currency,
+        } });
+        return res.status(201).json({ url: session.url });
+    } catch (err) {
+        console.error("Failed to create seller plan checkout:", err);
+        return res.status(500).json({ message: "Could not start Stripe Checkout." });
+    }
+});
+
+app.post("/stripe/webhook", async (req, res) => {
+    if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET) return res.status(503).send("Stripe webhook is not configured.");
+    const signature = req.get("stripe-signature");
+    if (!signature || !Buffer.isBuffer(req.rawBody)) return res.status(400).send("Missing Stripe signature or raw request body.");
+    let event;
+    try {
+        event = stripe.webhooks.constructEvent(req.rawBody, signature, process.env.STRIPE_WEBHOOK_SECRET);
+    } catch (err) {
+        console.warn("Stripe webhook signature verification failed:", err.message);
+        return res.status(400).send("Invalid Stripe webhook signature.");
+    }
+    if (!["checkout.session.completed", "checkout.session.async_payment_succeeded"].includes(event.type)) return res.status(200).json({ received: true });
+
+    const session = event.data.object;
+    if (session.payment_status !== "paid" || session.mode !== "payment" || session.metadata?.upgradeType !== "unlimited_products") {
+        return res.status(200).json({ received: true });
+    }
+    const sellerId = session.metadata?.sellerId;
+    if (!sellerId || session.client_reference_id !== sellerId) return res.status(400).send("Invalid seller reference.");
+    try {
+        const seller = await users.findOne({ ...profileUserFilter(sellerId), role: "seller" });
+        if (!seller) return res.status(400).send("Seller account not found.");
+        if (seller.sellerProductCheckoutSessionId !== session.id) {
+            const alreadyApplied = await sellerProductUpgrades.findOne({ _id: session.id });
+            if (alreadyApplied) return res.status(200).json({ received: true });
+            return res.status(400).send("Checkout session does not match the seller's pending upgrade.");
+        }
+        const expectedAmount = Math.round(Number(seller.sellerProductCheckoutAmount) * 100);
+        const expectedCurrency = seller.sellerProductCheckoutCurrency;
+        if (session.amount_total !== expectedAmount || session.currency !== expectedCurrency) return res.status(400).send("Payment amount does not match the pending upgrade.");
+
+        const paidAt = new Date();
+        await sellerProductUpgrades.updateOne({ _id: session.id }, { $setOnInsert: {
+            sellerId,
+            amount: session.amount_total / 100,
+            currency: session.currency,
+            stripeSessionId: session.id,
+            paidAt,
+        } }, { upsert: true });
+        await users.updateOne(profileUserFilter(sellerId), {
+            $set: { sellerProductUnlimited: true, sellerProductUpgradePaidAt: paidAt, sellerProductUpgradeSessionId: session.id },
+            $unset: { sellerProductCheckoutSessionId: "", sellerProductCheckoutAmount: "", sellerProductCheckoutCurrency: "" },
+        });
+        return res.status(200).json({ received: true });
+    } catch (err) {
+        console.error("Failed to fulfill seller product upgrade:", err);
+        return res.status(500).send("Failed to fulfill seller product upgrade.");
+    }
+});
+
 app.post("/seller-products", async (req, res) => {
     const productDetails = req.body;
 
@@ -535,6 +708,9 @@ app.post("/seller-products", async (req, res) => {
     if (typeof productDetails.sellerId !== "string" || !productDetails.sellerId.trim()) {
         return res.status(400).json({ message: "sellerId is required." });
     }
+
+    const sellerId = req.get("x-seller-id")?.trim();
+    if (!sellerId || sellerId !== productDetails.sellerId.trim()) return res.status(401).json({ message: "Seller identity is required." });
 
     const newProduct = {
         ...productDetails,
@@ -548,7 +724,22 @@ app.post("/seller-products", async (req, res) => {
     delete newProduct._id;
 
     try {
-        if (!await isActiveSeller(newProduct.sellerId)) return res.status(403).json({ message: "This seller account is suspended or unavailable." });
+        if (!await isActiveSeller(sellerId)) return res.status(403).json({ message: "This seller account is suspended or unavailable." });
+        const [seller, productCount, plan] = await Promise.all([
+            users.findOne(profileUserFilter(sellerId), { projection: { sellerProductUnlimited: 1 } }),
+            sellerProducts.countDocuments({ sellerId }),
+            getSellerProductPlan(),
+        ]);
+        if (!seller?.sellerProductUnlimited && productCount >= plan.freeProductLimit) {
+            return res.status(402).json({
+                code: "PRODUCT_LIMIT_REACHED",
+                message: `Your free plan includes ${plan.freeProductLimit} products. Upgrade once to add unlimited products.`,
+                productCount,
+                freeProductLimit: plan.freeProductLimit,
+                upgradeAmount: plan.upgradeAmount,
+                currency: plan.currency,
+            });
+        }
         const result = await sellerProducts.insertOne(newProduct);
         return res.status(201).json({
             message: "Seller product created successfully.",
