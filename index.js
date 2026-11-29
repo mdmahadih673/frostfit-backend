@@ -450,6 +450,51 @@ app.patch("/admin/seller-products/:productId/review", requireAdminId, async (req
     }
 });
 
+app.patch("/admin/seller-products/:productId/catalog", requireAdminId, async (req, res) => {
+    const { productId } = req.params;
+    if (!ObjectId.isValid(productId)) return res.status(400).json({ message: "A valid productId is required." });
+    const set = { updatedAt: new Date() };
+    const body = req.body ?? {};
+    if (body.categoryId !== undefined) {
+        if (typeof body.categoryId !== "string" || !body.categoryId.trim() || body.categoryId.trim().length > 80) return res.status(400).json({ message: "Category must be between 1 and 80 characters." });
+        set.categoryId = body.categoryId.trim();
+    }
+    if (body.season !== undefined) {
+        const season = typeof body.season === "string" ? body.season.trim() : "";
+        if (!["Winter", "Summer", "Autumn", "Spring", "All season"].includes(season)) return res.status(400).json({ message: "Choose a valid product season." });
+        set["details.season"] = season;
+    }
+    if (body.discountPrice !== undefined) {
+        if (typeof body.discountPrice !== "number" || !Number.isFinite(body.discountPrice) || body.discountPrice < 0) return res.status(400).json({ message: "Discount price must be a non-negative number." });
+    }
+    if (body.isFeatured !== undefined && typeof body.isFeatured !== "boolean") return res.status(400).json({ message: "isFeatured must be true or false." });
+    if (Object.keys(set).length === 1 && body.discountPrice === undefined && body.isFeatured === undefined) return res.status(400).json({ message: "Provide at least one catalog update." });
+
+    try {
+        const filter = { _id: new ObjectId(productId) };
+        const product = await sellerProducts.findOne(filter);
+        if (!product) return res.status(404).json({ message: "Product not found." });
+        if (body.discountPrice !== undefined) {
+            const basePrice = Number(product.pricing?.price);
+            if (body.discountPrice >= basePrice && body.discountPrice !== 0) return res.status(400).json({ message: "Discount price must be lower than the regular price." });
+            set["pricing.discountPrice"] = body.discountPrice;
+        }
+        if (body.isFeatured === true && product.status !== "active") return res.status(409).json({ message: "Only approved active products can be featured." });
+        if (body.isFeatured !== undefined) {
+            set.isFeatured = body.isFeatured;
+            if (body.isFeatured) set.featuredAt = new Date();
+        }
+        const update = { $set: set };
+        if (body.isFeatured === false) update.$unset = { featuredAt: "" };
+        const result = await sellerProducts.findOneAndUpdate(filter, update, { returnDocument: "after" });
+        if (!result) return res.status(404).json({ message: "Product not found." });
+        return res.status(200).json({ message: "Catalog settings saved.", product: { ...result, _id: String(result._id) } });
+    } catch (err) {
+        console.error("Failed to update catalog settings:", err);
+        return res.status(500).json({ message: "Failed to update catalog settings." });
+    }
+});
+
 app.get("/admin/sellers", requireAdminId, async (_req, res) => {
     try {
         const sellerAccounts = await users.find(
