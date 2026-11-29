@@ -1,11 +1,14 @@
 import express from "express";
 import { MongoClient, ObjectId } from "mongodb";
+import { randomBytes, scrypt as scryptCallback } from "node:crypto";
+import { promisify } from "node:util";
 import cors from "cors";
 import 'dotenv/config'
 
 
 const app = express();
 const port = process.env.PORT || 5000;
+const scrypt = promisify(scryptCallback);
 
 app.use(cors());
 app.use("/admin/site-settings/homepage-hero/upload", express.json({ limit: "7mb" }));
@@ -97,6 +100,17 @@ async function recordAdminActivity({ adminId, action, target, details = {} }) {
         details,
         createdAt: new Date(),
     });
+}
+
+async function hashAuthPassword(password) {
+    const salt = randomBytes(16).toString("hex");
+    const derivedKey = await scrypt(password.normalize("NFKC"), salt, 64, {
+        N: 16384,
+        r: 16,
+        p: 1,
+        maxmem: 128 * 16384 * 16 * 2,
+    });
+    return `${salt}:${derivedKey.toString("hex")}`;
 }
 
 async function isActiveSeller(sellerId) {
@@ -862,6 +876,76 @@ app.get("/admin/activity", requireAdminId, async (_req, res) => {
     } catch (err) {
         console.error("Failed to fetch admin activity:", err);
         return res.status(500).json({ message: "Failed to load admin activity." });
+    }
+});
+
+app.post("/admin/users", requireAdminId, async (req, res) => {
+    const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+    const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const phone = typeof req.body?.phone === "string" ? req.body.phone.trim() : "";
+    const image = typeof req.body?.image === "string" ? req.body.image.trim() : "";
+    const role = typeof req.body?.role === "string" ? req.body.role.trim() : "";
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+
+    if (name.length < 2 || name.length > 100) return res.status(400).json({ message: "Name must be between 2 and 100 characters." });
+    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ message: "Enter a valid email address." });
+    if (phone.length > 40) return res.status(400).json({ message: "Phone number must be 40 characters or less." });
+    if (image.length > 2000 || (image && !/^https?:\/\//i.test(image))) return res.status(400).json({ message: "Profile image must be a valid HTTP or HTTPS URL." });
+    if (!["customer", "seller", "admin"].includes(role)) return res.status(400).json({ message: "Role must be customer, seller, or admin." });
+    if (password.length < 8 || password.length > 128) return res.status(400).json({ message: "Password must be between 8 and 128 characters." });
+
+    const userId = new ObjectId().toHexString();
+    const now = new Date();
+    try {
+        const existing = await users.findOne({ email }, { projection: { _id: 1 } });
+        if (existing) return res.status(409).json({ message: "An account with this email already exists." });
+
+        const hashedPassword = await hashAuthPassword(password);
+        await users.insertOne({
+            _id: userId,
+            name,
+            email,
+            emailVerified: false,
+            image,
+            phone,
+            role,
+            createdAt: now,
+            updatedAt: now,
+        });
+        try {
+            await authAccounts.insertOne({
+                _id: new ObjectId().toHexString(),
+                accountId: userId,
+                providerId: "credential",
+                userId,
+                password: hashedPassword,
+                createdAt: now,
+                updatedAt: now,
+            });
+        } catch (accountError) {
+            await users.deleteOne({ _id: userId });
+            throw accountError;
+        }
+
+        await recordAdminActivity({
+            adminId: req.adminId,
+            action: "user_created",
+            target: { id: userId, name, email, role },
+        });
+        return res.status(201).json({ message: "User created.", user: {
+            id: userId,
+            name,
+            email,
+            phone,
+            image,
+            role,
+            emailVerified: false,
+            createdAt: now,
+        } });
+    } catch (err) {
+        if (err?.code === 11000) return res.status(409).json({ message: "An account with this email already exists." });
+        console.error("Failed to create user:", err);
+        return res.status(500).json({ message: "Failed to create user." });
     }
 });
 
