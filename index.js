@@ -143,7 +143,13 @@ app.patch("/admin/site-settings/homepage-hero", requireAdminId, async (req, res)
         if (eyebrow.length > 100 || headline.length > 180 || description.length > 500 || sideText.length > 100) {
             return res.status(400).json({ message: "Slide text is too long. Shorten it and try again." });
         }
-        slides.push({ id, imageUrl, eyebrow, headline, description, sideText });
+        const colors = {};
+        for (const field of ["eyebrowColor", "headlineColor", "headlineAccentColor", "descriptionColor", "sideTextColor"]) {
+            const value = typeof item[field] === "string" ? item[field].trim() : "";
+            if (!/^#[\da-fA-F]{6}$/.test(value)) return res.status(400).json({ message: "Text colors must be valid six-digit hex colors." });
+            colors[field] = value.toLowerCase();
+        }
+        slides.push({ id, imageUrl, eyebrow, headline, description, sideText, ...colors });
     }
     try {
         await siteSettings.updateOne(
