@@ -136,7 +136,14 @@ app.patch("/admin/site-settings/homepage-hero", requireAdminId, async (req, res)
             return res.status(400).json({ message: "Each slide needs a valid public image URL." });
         }
         ids.add(id);
-        slides.push({ id, imageUrl });
+        const eyebrow = typeof item.eyebrow === "string" ? item.eyebrow.trim() : "";
+        const headline = typeof item.headline === "string" ? item.headline.trim() : "";
+        const description = typeof item.description === "string" ? item.description.trim() : "";
+        const sideText = typeof item.sideText === "string" ? item.sideText.trim() : "";
+        if (eyebrow.length > 100 || headline.length > 180 || description.length > 500 || sideText.length > 100) {
+            return res.status(400).json({ message: "Slide text is too long. Shorten it and try again." });
+        }
+        slides.push({ id, imageUrl, eyebrow, headline, description, sideText });
     }
     try {
         await siteSettings.updateOne(
