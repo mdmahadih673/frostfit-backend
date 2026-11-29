@@ -884,7 +884,7 @@ app.post("/admin/users", requireAdminId, async (req, res) => {
     const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
     const phone = typeof req.body?.phone === "string" ? req.body.phone.trim() : "";
     const image = typeof req.body?.image === "string" ? req.body.image.trim() : "";
-    const role = typeof req.body?.role === "string" ? req.body.role.trim() : "";
+    const role = typeof req.body?.role === "string" && req.body.role.trim() ? req.body.role.trim() : "customer";
     const password = typeof req.body?.password === "string" ? req.body.password : "";
 
     if (name.length < 2 || name.length > 100) return res.status(400).json({ message: "Name must be between 2 and 100 characters." });
