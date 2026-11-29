@@ -552,13 +552,34 @@ app.get("/admin/seller-product-plan", requireAdminId, async (_req, res) => {
 
 app.get("/admin/seller-product-upgrades", requireAdminId, async (_req, res) => {
     try {
-        const [payments, revenueByCurrency] = await Promise.all([
+        const [storedPayments, revenueByCurrency] = await Promise.all([
             sellerProductUpgrades.find({}).sort({ paidAt: -1 }).limit(250).toArray(),
             sellerProductUpgrades.aggregate([
                 { $group: { _id: "$currency", total: { $sum: "$amount" }, count: { $sum: 1 } } },
                 { $sort: { _id: 1 } },
             ]).toArray(),
         ]);
+        const payments = await Promise.all(storedPayments.map(async (payment) => {
+            if (payment.stripeChargeId || payment.stripePaymentIntentId || !stripe || !payment.stripeSessionId) return payment;
+            try {
+                const session = await stripe.checkout.sessions.retrieve(String(payment.stripeSessionId), { expand: ["payment_intent.latest_charge"] });
+                let paymentIntent = session.payment_intent;
+                if (typeof paymentIntent === "string") paymentIntent = await stripe.paymentIntents.retrieve(paymentIntent, { expand: ["latest_charge"] });
+                const paymentIntentId = typeof paymentIntent === "string" ? paymentIntent : paymentIntent?.id;
+                const latestCharge = paymentIntent && typeof paymentIntent !== "string" ? paymentIntent.latest_charge : null;
+                const chargeId = typeof latestCharge === "string" ? latestCharge : latestCharge?.id;
+                const transactionId = chargeId || paymentIntentId;
+                if (!transactionId) return payment;
+                await sellerProductUpgrades.updateOne({ _id: payment._id }, { $set: {
+                    ...(chargeId ? { stripeChargeId: chargeId } : {}),
+                    ...(paymentIntentId ? { stripePaymentIntentId: paymentIntentId } : {}),
+                } });
+                return { ...payment, ...(chargeId ? { stripeChargeId: chargeId } : {}), ...(paymentIntentId ? { stripePaymentIntentId: paymentIntentId } : {}) };
+            } catch (err) {
+                console.warn("Could not retrieve Stripe transaction reference:", err.message);
+                return payment;
+            }
+        }));
         const sellerIds = [...new Set(payments.map((payment) => String(payment.sellerId ?? "" )).filter(Boolean))];
         const sellers = await Promise.all(sellerIds.map((sellerId) => users.findOne(profileUserFilter(sellerId), { projection: { name: 1, email: 1 } })));
         const sellersById = new Map(sellerIds.map((sellerId, index) => [sellerId, sellers[index]]));
@@ -572,6 +593,7 @@ app.get("/admin/seller-product-upgrades", requireAdminId, async (_req, res) => {
                     sellerEmail: String(seller?.email ?? ""),
                     amount: Number(payment.amount) || 0,
                     currency: String(payment.currency ?? "bdt").toLowerCase(),
+                    transactionId: String(payment.stripeChargeId ?? payment.stripePaymentIntentId ?? ""),
                     stripeSessionId: String(payment.stripeSessionId ?? payment._id),
                     paidAt: payment.paidAt instanceof Date ? payment.paidAt.toISOString() : payment.paidAt ?? null,
                     status: "paid",
@@ -693,14 +715,23 @@ async function fulfillSellerProductUpgrade(session) {
     const alreadyApplied = await sellerProductUpgrades.findOne({ _id: session.id });
     if (alreadyApplied) return true;
     if (seller.sellerProductCheckoutSessionId !== session.id) throw new Error("Checkout session does not match the seller's pending upgrade.");
+    const detailedSession = stripe
+        ? await stripe.checkout.sessions.retrieve(session.id, { expand: ["payment_intent.latest_charge"] })
+        : session;
+    const paymentIntent = detailedSession.payment_intent;
+    const paymentIntentId = typeof paymentIntent === "string" ? paymentIntent : paymentIntent?.id;
+    const latestCharge = paymentIntent && typeof paymentIntent !== "string" ? paymentIntent.latest_charge : null;
+    const chargeId = typeof latestCharge === "string" ? latestCharge : latestCharge?.id;
     const expectedAmount = Math.round(Number(seller.sellerProductCheckoutAmount) * 100);
-    if (session.amount_total !== expectedAmount || session.currency !== seller.sellerProductCheckoutCurrency) throw new Error("Payment amount does not match the pending upgrade.");
+    if (detailedSession.amount_total !== expectedAmount || detailedSession.currency !== seller.sellerProductCheckoutCurrency) throw new Error("Payment amount does not match the pending upgrade.");
     const paidAt = new Date();
     await sellerProductUpgrades.updateOne({ _id: session.id }, { $setOnInsert: {
         sellerId,
-        amount: session.amount_total / 100,
-        currency: session.currency,
+        amount: detailedSession.amount_total / 100,
+        currency: detailedSession.currency,
         stripeSessionId: session.id,
+        ...(chargeId ? { stripeChargeId: chargeId } : {}),
+        ...(paymentIntentId ? { stripePaymentIntentId: paymentIntentId } : {}),
         paidAt,
     } }, { upsert: true });
     await users.updateOne(profileUserFilter(sellerId), {
