@@ -548,6 +548,65 @@ app.patch("/admin/sellers/:sellerId/status", requireAdminId, async (req, res) =>
     }
 });
 
+app.get("/admin/reviews", requireAdminId, async (_req, res) => {
+    try {
+        const reviews = await productReviews.find({}).sort({ updatedAt: -1 }).toArray();
+        const productIds = [...new Set(reviews.map((review) => String(review.productId)))];
+        const products = productIds.length ? await sellerProducts.find({ _id: { $in: productIds.filter(ObjectId.isValid).map((id) => new ObjectId(id)) } }, { projection: { name: 1, sellerId: 1, images: 1 } }).toArray() : [];
+        const productMap = new Map(products.map((product) => [String(product._id), product]));
+        return res.status(200).json({ reviews: reviews.map((review) => {
+            const product = productMap.get(String(review.productId));
+            return {
+                _id: String(review._id),
+                productId: String(review.productId),
+                productName: String(product?.name ?? "Removed product"),
+                sellerId: String(product?.sellerId ?? ""),
+                productThumbnail: typeof product?.images?.thumbnail === "string" ? product.images.thumbnail : "",
+                customerName: String(review.customerName ?? "Customer"),
+                customerId: String(review.customerId ?? ""),
+                rating: Number(review.rating) || 0,
+                comment: String(review.comment ?? ""),
+                isHidden: review.isHidden === true,
+                createdAt: review.createdAt ?? review.updatedAt ?? null,
+                updatedAt: review.updatedAt ?? null,
+            };
+        }) });
+    } catch (err) {
+        console.error("Failed to fetch reviews for moderation:", err);
+        return res.status(500).json({ message: "Failed to load reviews." });
+    }
+});
+
+app.patch("/admin/reviews/:reviewId/moderation", requireAdminId, async (req, res) => {
+    const { reviewId } = req.params;
+    const isHidden = req.body?.isHidden;
+    if (!ObjectId.isValid(reviewId)) return res.status(400).json({ message: "A valid reviewId is required." });
+    if (typeof isHidden !== "boolean") return res.status(400).json({ message: "isHidden must be true or false." });
+    try {
+        const result = await productReviews.updateOne(
+            { _id: new ObjectId(reviewId) },
+            { $set: { isHidden, moderatedBy: req.adminId, moderatedAt: new Date() } },
+        );
+        if (!result.matchedCount) return res.status(404).json({ message: "Review not found." });
+        return res.status(200).json({ message: isHidden ? "Review hidden." : "Review restored." });
+    } catch (err) {
+        console.error("Failed to moderate review:", err);
+        return res.status(500).json({ message: "Failed to update review." });
+    }
+});
+
+app.delete("/admin/reviews/:reviewId", requireAdminId, async (req, res) => {
+    if (!ObjectId.isValid(req.params.reviewId)) return res.status(400).json({ message: "A valid reviewId is required." });
+    try {
+        const result = await productReviews.deleteOne({ _id: new ObjectId(req.params.reviewId) });
+        if (!result.deletedCount) return res.status(404).json({ message: "Review not found." });
+        return res.status(200).json({ message: "Review permanently removed." });
+    } catch (err) {
+        console.error("Failed to remove review:", err);
+        return res.status(500).json({ message: "Failed to remove review." });
+    }
+});
+
 app.get("/admin/users", requireAdminId, async (_req, res) => {
     try {
         const accountUsers = await users.find({}).sort({ createdAt: -1 }).toArray();
@@ -863,7 +922,7 @@ app.get("/api/seller/reviews", async (req, res) => {
         if (!products.length) return res.status(200).json({ reviews: [], reviewCount: 0, averageRating: 0 });
         const productIds = products.map((product) => String(product._id));
         const productById = new Map(products.map((product) => [String(product._id), product]));
-        const reviews = await productReviews.find({ productId: { $in: productIds } }).sort({ updatedAt: -1 }).toArray();
+        const reviews = await productReviews.find({ productId: { $in: productIds }, isHidden: { $ne: true } }).sort({ updatedAt: -1 }).toArray();
         const safeReviews = reviews.map((review) => {
             const product = productById.get(String(review.productId));
             return {
@@ -1057,9 +1116,17 @@ app.post("/api/orders", requireCustomerId, async (req, res) => {
 app.get("/api/products/:productId/reviews", async (req, res) => {
     if (!ObjectId.isValid(req.params.productId)) return res.status(400).json({ message: "A valid productId is required." });
     try {
-        const reviews = await productReviews.find({ productId: req.params.productId }).sort({ updatedAt: -1 }).toArray();
+        const reviews = await productReviews.find({ productId: req.params.productId, isHidden: { $ne: true } }).sort({ updatedAt: -1 }).toArray();
         const averageRating = reviews.length ? reviews.reduce((sum, review) => sum + review.rating, 0) / reviews.length : 0;
-        return res.status(200).json({ reviews: reviews.map((review) => ({ ...review, _id: String(review._id) })), averageRating, reviewCount: reviews.length });
+        return res.status(200).json({ reviews: reviews.map((review) => ({
+            _id: String(review._id),
+            customerId: String(review.customerId ?? ""),
+            customerName: String(review.customerName ?? "Customer"),
+            rating: Number(review.rating) || 0,
+            comment: String(review.comment ?? ""),
+            createdAt: review.createdAt ?? review.updatedAt ?? null,
+            updatedAt: review.updatedAt ?? null,
+        })), averageRating, reviewCount: reviews.length });
     } catch (err) {
         console.error("Failed to fetch product reviews:", err);
         return res.status(500).json({ message: "Failed to load product reviews." });
