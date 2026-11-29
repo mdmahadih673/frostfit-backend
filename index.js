@@ -562,56 +562,6 @@ app.delete("/admin/users/:userId", requireAdminId, async (req, res) => {
     }
 });
 
-app.get("/admin/orders", requireAdminId, async (_req, res) => {
-    try {
-        const orders = await customerOrders.find({}).sort({ createdAt: -1 }).toArray();
-        return res.status(200).json({ orders: orders.map((order) => ({
-            ...order,
-            _id: String(order._id),
-            customerId: String(order.customerId ?? order.userId ?? ""),
-            returnRequest: order.returnRequest ?? null,
-        })) });
-    } catch (err) {
-        console.error("Failed to fetch admin orders:", err);
-        return res.status(500).json({ message: "Failed to load orders." });
-    }
-});
-
-app.patch("/admin/orders/:orderId", requireAdminId, async (req, res) => {
-    const { orderId } = req.params;
-    const status = typeof req.body?.status === "string" ? req.body.status.trim() : "";
-    const returnStatus = typeof req.body?.returnStatus === "string" ? req.body.returnStatus.trim() : "";
-    if (!ObjectId.isValid(orderId)) return res.status(400).json({ message: "A valid orderId is required." });
-    if (status && !["pending", "confirmed", "rejected", "delivered", "cancelled"].includes(status)) return res.status(400).json({ message: "Choose a valid order status." });
-    if (returnStatus && !["approved", "rejected", "refunded"].includes(returnStatus)) return res.status(400).json({ message: "Choose a valid return status." });
-    if (status && returnStatus) return res.status(400).json({ message: "Update the order or return status separately." });
-    if (!status && !returnStatus) return res.status(400).json({ message: "Provide an order status or return status." });
-
-    try {
-        const filter = { _id: new ObjectId(orderId) };
-        const order = await customerOrders.findOne(filter);
-        if (!order) return res.status(404).json({ message: "Order not found." });
-        const set = { updatedAt: new Date() };
-        if (status) set.status = status;
-        if (returnStatus) {
-            const currentReturnStatus = order.returnRequest?.status;
-            const validTransition = (currentReturnStatus === "requested" && ["approved", "rejected"].includes(returnStatus))
-                || (currentReturnStatus === "approved" && returnStatus === "refunded");
-            if (!validTransition) return res.status(409).json({ message: "This return request has already been processed or is not ready for that action." });
-            filter["returnRequest.status"] = currentReturnStatus;
-            set["returnRequest.status"] = returnStatus;
-            set["returnRequest.updatedAt"] = new Date();
-        }
-        const result = await customerOrders.updateOne(filter, { $set: set });
-        if (!result.modifiedCount) return res.status(409).json({ message: "The order changed before this update could be saved. Refresh and try again." });
-        const updated = await customerOrders.findOne({ _id: new ObjectId(orderId) });
-        return res.status(200).json({ message: "Order updated.", order: { ...updated, _id: String(updated._id), customerId: String(updated.customerId ?? updated.userId ?? ""), returnRequest: updated.returnRequest ?? null } });
-    } catch (err) {
-        console.error("Failed to update admin order:", err);
-        return res.status(500).json({ message: "Failed to update order." });
-    }
-});
-
 app.get("/seller-products/:sellerId", async (req, res) => {
     const sellerId = req.params.sellerId?.trim();
 
