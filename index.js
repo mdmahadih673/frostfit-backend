@@ -38,6 +38,8 @@ const customerAddresses = database.collection("customerAddresses");
 const customerSavedItems = database.collection("customerSavedItems");
 const siteSettings = database.collection("siteSettings");
 const adminActivityLogs = database.collection("adminActivityLogs");
+const sellerStoreSettings = database.collection("sellerStoreSettings");
+const sellerPayoutRequests = database.collection("sellerPayoutRequests");
 
 function requireCustomerId(req, res, next) {
     const customerId = req.get("x-customer-id")?.trim();
@@ -115,6 +117,44 @@ async function hashAuthPassword(password) {
 
 async function isActiveSeller(sellerId) {
     return Boolean(await users.findOne({ ...profileUserFilter(sellerId), role: "seller", sellerStatus: { $ne: "suspended" } }, { projection: { _id: 1 } }));
+}
+
+async function requireActiveSeller(req, res, next) {
+    const sellerId = req.get("x-seller-id")?.trim();
+    if (!sellerId) return res.status(401).json({ message: "Seller ID required." });
+    try {
+        if (!await isActiveSeller(sellerId)) return res.status(403).json({ message: "This seller account is suspended or unavailable." });
+        req.sellerId = sellerId;
+        return next();
+    } catch (err) {
+        console.error("Failed to verify seller access:", err);
+        return res.status(500).json({ message: "Could not verify seller access." });
+    }
+}
+
+async function getSellerPayoutSummary(sellerId) {
+    const sellerItems = await sellerProducts.find({ sellerId }, { projection: { _id: 1 } }).toArray();
+    const productIds = sellerItems.map((item) => String(item._id));
+    const orders = productIds.length
+        ? await customerOrders.find({ "items.productId": { $in: productIds }, status: { $in: ["delivered", "completed"] }, "returnRequest.status": { $ne: "refunded" } }).toArray()
+        : [];
+    const earned = orders.reduce((sum, order) => sum + (Array.isArray(order.items) ? order.items
+        .filter((item) => productIds.includes(String(item.productId)))
+        .reduce((itemsTotal, item) => itemsTotal + (Number(item.unitPrice) || 0) * (Number(item.quantity) || 1), 0) : 0), 0);
+    const [requests, commitments] = await Promise.all([
+        sellerPayoutRequests.find({ sellerId }).sort({ createdAt: -1 }).limit(100).toArray(),
+        sellerPayoutRequests.aggregate([
+            { $match: { sellerId, status: { $in: ["pending", "processing", "paid", "completed"] } } },
+            { $group: { _id: null, total: { $sum: "$amount" } } },
+        ]).toArray(),
+    ]);
+    const committed = Number(commitments[0]?.total) || 0;
+    return {
+        earned,
+        committed,
+        available: Math.max(0, earned - committed),
+        requests: requests.map((request) => ({ ...request, _id: String(request._id) })),
+    };
 }
 
 function escapeRegex(value) {
@@ -879,6 +919,57 @@ app.get("/admin/activity", requireAdminId, async (_req, res) => {
     }
 });
 
+app.get("/admin/payout-requests", requireAdminId, async (_req, res) => {
+    try {
+        const requests = await sellerPayoutRequests.find({}).sort({ createdAt: -1 }).limit(200).toArray();
+        const sellerIds = [...new Set(requests.map((request) => String(request.sellerId ?? "" )).filter(Boolean))];
+        const sellers = await Promise.all(sellerIds.map(async (sellerId) => [sellerId, await users.findOne(profileUserFilter(sellerId), { projection: { name: 1, email: 1 } })]));
+        const sellerById = new Map(sellers);
+        return res.status(200).json({ requests: requests.map((request) => {
+            const seller = sellerById.get(String(request.sellerId));
+            return {
+                ...request,
+                _id: String(request._id),
+                amount: Number(request.amount) || 0,
+                status: String(request.status ?? "pending"),
+                seller: { id: String(request.sellerId ?? ""), name: String(seller?.name ?? "Removed seller"), email: String(seller?.email ?? "") },
+            };
+        }) });
+    } catch (err) {
+        console.error("Failed to fetch payout requests:", err);
+        return res.status(500).json({ message: "Failed to load payout requests." });
+    }
+});
+
+app.patch("/admin/payout-requests/:requestId", requireAdminId, async (req, res) => {
+    const { requestId } = req.params;
+    const status = typeof req.body?.status === "string" ? req.body.status.trim() : "";
+    const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+    if (!ObjectId.isValid(requestId)) return res.status(400).json({ message: "A valid payout request ID is required." });
+    if (!["processing", "paid", "rejected"].includes(status)) return res.status(400).json({ message: "Status must be processing, paid, or rejected." });
+    if (status === "rejected" && (reason.length < 5 || reason.length > 300)) return res.status(400).json({ message: "Add a rejection reason between 5 and 300 characters." });
+    try {
+        const filter = { _id: new ObjectId(requestId), status: { $in: ["pending", "processing"] } };
+        const existing = await sellerPayoutRequests.findOne(filter);
+        if (!existing) return res.status(404).json({ message: "Pending payout request not found." });
+        const now = new Date();
+        const result = await sellerPayoutRequests.findOneAndUpdate(filter, {
+            $set: { status, updatedAt: now, reviewedBy: req.adminId, ...(status === "rejected" ? { reviewReason: reason } : {}) },
+        }, { returnDocument: "after" });
+        if (!result) return res.status(409).json({ message: "This payout request was already updated." });
+        await recordAdminActivity({
+            adminId: req.adminId,
+            action: "payout_status_updated",
+            target: { id: requestId, name: `Payout request · ${String(existing.sellerId)}`, sellerId: String(existing.sellerId) },
+            details: { fromStatus: String(existing.status), toStatus: status, amount: Number(existing.amount) || 0, ...(status === "rejected" ? { reason } : {}) },
+        });
+        return res.status(200).json({ message: "Payout request updated.", request: { ...result, _id: String(result._id) } });
+    } catch (err) {
+        console.error("Failed to update payout request:", err);
+        return res.status(500).json({ message: "Failed to update payout request." });
+    }
+});
+
 app.post("/admin/users", requireAdminId, async (req, res) => {
     const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
     const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
@@ -1212,6 +1303,73 @@ app.delete("/customer-saved-items/:itemId", requireCustomerId, async (req, res) 
     } catch (err) {
         console.error("Failed to remove saved item:", err);
         return res.status(500).json({ message: "Failed to remove saved item." });
+    }
+});
+
+// Seller store profile settings
+app.get("/api/seller/settings", requireActiveSeller, async (req, res) => {
+    try {
+        const [settings, seller] = await Promise.all([
+            sellerStoreSettings.findOne({ _id: req.sellerId }),
+            users.findOne(profileUserFilter(req.sellerId), { projection: { name: 1, email: 1 } }),
+        ]);
+        return res.status(200).json({ settings: {
+            storeName: String(settings?.storeName ?? seller?.name ?? ""),
+            contactEmail: String(settings?.contactEmail ?? seller?.email ?? ""),
+            description: String(settings?.description ?? ""),
+            updatedAt: settings?.updatedAt ?? null,
+        } });
+    } catch (err) {
+        console.error("Failed to load seller store settings:", err);
+        return res.status(500).json({ message: "Failed to load store settings." });
+    }
+});
+
+app.put("/api/seller/settings", requireActiveSeller, async (req, res) => {
+    const storeName = typeof req.body?.storeName === "string" ? req.body.storeName.trim() : "";
+    const contactEmail = typeof req.body?.contactEmail === "string" ? req.body.contactEmail.trim().toLowerCase() : "";
+    const description = typeof req.body?.description === "string" ? req.body.description.trim() : "";
+    if (storeName.length < 2 || storeName.length > 100) return res.status(400).json({ message: "Store name must be between 2 and 100 characters." });
+    if (contactEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactEmail)) return res.status(400).json({ message: "Enter a valid contact email." });
+    if (description.length > 1000) return res.status(400).json({ message: "Store description must be 1000 characters or less." });
+    try {
+        const now = new Date();
+        await sellerStoreSettings.updateOne(
+            { _id: req.sellerId },
+            { $set: { sellerId: req.sellerId, storeName, contactEmail, description, updatedAt: now }, $setOnInsert: { createdAt: now } },
+            { upsert: true },
+        );
+        return res.status(200).json({ message: "Store settings saved.", settings: { storeName, contactEmail, description, updatedAt: now } });
+    } catch (err) {
+        console.error("Failed to save seller store settings:", err);
+        return res.status(500).json({ message: "Failed to save store settings." });
+    }
+});
+
+// Seller payout requests are recorded for manual processing; no transfer is sent automatically.
+app.get("/api/seller/payouts", requireActiveSeller, async (req, res) => {
+    try {
+        const summary = await getSellerPayoutSummary(req.sellerId);
+        return res.status(200).json(summary);
+    } catch (err) {
+        console.error("Failed to load seller payouts:", err);
+        return res.status(500).json({ message: "Failed to load payout information." });
+    }
+});
+
+app.post("/api/seller/payouts/requests", requireActiveSeller, async (req, res) => {
+    try {
+        const existingPending = await sellerPayoutRequests.findOne({ sellerId: req.sellerId, status: "pending" }, { projection: { _id: 1 } });
+        if (existingPending) return res.status(409).json({ message: "You already have a payout request awaiting review." });
+        const summary = await getSellerPayoutSummary(req.sellerId);
+        if (summary.available < 1) return res.status(409).json({ message: "There is no delivered order balance available to request." });
+        const now = new Date();
+        const request = { sellerId: req.sellerId, amount: summary.available, status: "pending", createdAt: now, updatedAt: now };
+        const result = await sellerPayoutRequests.insertOne(request);
+        return res.status(201).json({ message: "Payout request submitted for review.", request: { ...request, _id: String(result.insertedId) } });
+    } catch (err) {
+        console.error("Failed to create seller payout request:", err);
+        return res.status(500).json({ message: "Failed to submit payout request." });
     }
 });
 
