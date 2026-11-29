@@ -550,6 +550,44 @@ app.get("/admin/seller-product-plan", requireAdminId, async (_req, res) => {
     }
 });
 
+app.get("/admin/seller-product-upgrades", requireAdminId, async (_req, res) => {
+    try {
+        const [payments, revenueByCurrency] = await Promise.all([
+            sellerProductUpgrades.find({}).sort({ paidAt: -1 }).limit(250).toArray(),
+            sellerProductUpgrades.aggregate([
+                { $group: { _id: "$currency", total: { $sum: "$amount" }, count: { $sum: 1 } } },
+                { $sort: { _id: 1 } },
+            ]).toArray(),
+        ]);
+        const sellerIds = [...new Set(payments.map((payment) => String(payment.sellerId ?? "" )).filter(Boolean))];
+        const sellers = await Promise.all(sellerIds.map((sellerId) => users.findOne(profileUserFilter(sellerId), { projection: { name: 1, email: 1 } })));
+        const sellersById = new Map(sellerIds.map((sellerId, index) => [sellerId, sellers[index]]));
+        return res.status(200).json({
+            payments: payments.map((payment) => {
+                const seller = sellersById.get(String(payment.sellerId));
+                return {
+                    id: String(payment._id),
+                    sellerId: String(payment.sellerId ?? ""),
+                    sellerName: String(seller?.name ?? "Seller account"),
+                    sellerEmail: String(seller?.email ?? ""),
+                    amount: Number(payment.amount) || 0,
+                    currency: String(payment.currency ?? "bdt").toLowerCase(),
+                    stripeSessionId: String(payment.stripeSessionId ?? payment._id),
+                    paidAt: payment.paidAt instanceof Date ? payment.paidAt.toISOString() : payment.paidAt ?? null,
+                    status: "paid",
+                };
+            }),
+            summary: {
+                totalPayments: revenueByCurrency.reduce((sum, item) => sum + (Number(item.count) || 0), 0),
+                revenueByCurrency: revenueByCurrency.map((item) => ({ currency: String(item._id ?? "bdt"), total: Number(item.total) || 0, count: Number(item.count) || 0 })),
+            },
+        });
+    } catch (err) {
+        console.error("Failed to load seller upgrade payments:", err);
+        return res.status(500).json({ message: "Failed to load seller upgrade payments." });
+    }
+});
+
 app.patch("/admin/seller-product-plan", requireAdminId, async (req, res) => {
     const upgradeAmount = Number(req.body?.upgradeAmount);
     const currency = typeof req.body?.currency === "string" ? req.body.currency.toLowerCase() : "";
