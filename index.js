@@ -107,8 +107,12 @@ app.get("/", (_req, res) => {
 
 app.get("/site-settings/homepage-hero", async (_req, res) => {
     try {
-        const settings = await siteSettings.findOne({ _id: "homepage" }, { projection: { heroBannerImageUrl: 1 } });
-        return res.status(200).json({ imageUrl: typeof settings?.heroBannerImageUrl === "string" ? settings.heroBannerImageUrl : "" });
+        const settings = await siteSettings.findOne({ _id: "homepage" }, { projection: { heroBannerImageUrl: 1, heroBannerSlides: 1 } });
+        const imageUrl = typeof settings?.heroBannerImageUrl === "string" ? settings.heroBannerImageUrl : "";
+        const slides = Array.isArray(settings?.heroBannerSlides) && settings.heroBannerSlides.length
+            ? settings.heroBannerSlides
+            : [{ id: "winter-2026", imageUrl }];
+        return res.status(200).json({ slides });
     } catch (err) {
         console.error("Failed to load homepage hero settings:", err);
         return res.status(500).json({ message: "Failed to load homepage banner." });
@@ -116,23 +120,31 @@ app.get("/site-settings/homepage-hero", async (_req, res) => {
 });
 
 app.patch("/admin/site-settings/homepage-hero", requireAdminId, async (req, res) => {
-    const imageUrl = typeof req.body?.imageUrl === "string" ? req.body.imageUrl.trim() : null;
-    if (imageUrl === null || imageUrl.length > 2000) return res.status(400).json({ message: "Enter an image URL under 2000 characters." });
-    if (imageUrl) {
+    const incomingSlides = req.body?.slides;
+    if (!Array.isArray(incomingSlides) || incomingSlides.length < 1 || incomingSlides.length > 8) return res.status(400).json({ message: "Add between 1 and 8 banner slides." });
+    const slides = [];
+    const ids = new Set();
+    for (const item of incomingSlides) {
+        const id = typeof item?.id === "string" ? item.id.trim() : "";
+        const imageUrl = typeof item?.imageUrl === "string" ? item.imageUrl.trim() : "";
+        if (!id || id.length > 100 || ids.has(id)) return res.status(400).json({ message: "Every slide needs a unique ID." });
+        if (!imageUrl || imageUrl.length > 2000) return res.status(400).json({ message: "Each slide needs an image URL under 2000 characters." });
         try {
             const parsed = new URL(imageUrl);
             if (!["http:", "https:"].includes(parsed.protocol)) throw new Error("Unsupported protocol");
         } catch {
-            return res.status(400).json({ message: "Enter a valid public image URL starting with http:// or https://." });
+            return res.status(400).json({ message: "Each slide needs a valid public image URL." });
         }
+        ids.add(id);
+        slides.push({ id, imageUrl });
     }
     try {
         await siteSettings.updateOne(
             { _id: "homepage" },
-            { $set: { heroBannerImageUrl: imageUrl, updatedAt: new Date(), updatedBy: req.adminId } },
+            { $set: { heroBannerSlides: slides, updatedAt: new Date(), updatedBy: req.adminId }, $unset: { heroBannerImageUrl: "" } },
             { upsert: true },
         );
-        return res.status(200).json({ message: "Homepage banner saved.", imageUrl });
+        return res.status(200).json({ message: "Homepage banner slides saved.", slides });
     } catch (err) {
         console.error("Failed to save homepage hero settings:", err);
         return res.status(500).json({ message: "Failed to save homepage banner." });
