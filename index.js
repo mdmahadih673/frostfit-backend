@@ -34,6 +34,7 @@ const productReviews = database.collection("productReviews");
 const customerAddresses = database.collection("customerAddresses");
 const customerSavedItems = database.collection("customerSavedItems");
 const siteSettings = database.collection("siteSettings");
+const adminActivityLogs = database.collection("adminActivityLogs");
 
 function requireCustomerId(req, res, next) {
     const customerId = req.get("x-customer-id")?.trim();
@@ -85,6 +86,17 @@ function profileUserFilter(customerId) {
     const alternatives = [{ _id: customerId }, { id: customerId }];
     if (ObjectId.isValid(customerId)) alternatives.unshift({ _id: new ObjectId(customerId) });
     return { $or: alternatives };
+}
+
+async function recordAdminActivity({ adminId, action, target, details = {} }) {
+    const admin = await users.findOne(profileUserFilter(adminId), { projection: { name: 1, email: 1 } });
+    await adminActivityLogs.insertOne({
+        action,
+        actor: { id: adminId, name: String(admin?.name ?? "Admin"), email: String(admin?.email ?? "") },
+        target,
+        details,
+        createdAt: new Date(),
+    });
 }
 
 async function isActiveSeller(sellerId) {
@@ -545,6 +557,12 @@ app.patch("/admin/seller-products/:productId/review", requireAdminId, async (req
             { returnDocument: "after" },
         );
         if (!result) return res.status(409).json({ message: "This product has already been reviewed." });
+        await recordAdminActivity({
+            adminId: req.adminId,
+            action: decision === "approved" ? "product_approved" : "product_rejected",
+            target: { id: productId, name: String(existing.name ?? "Untitled product"), sellerId: String(existing.sellerId ?? "") },
+            details: decision === "rejected" ? { reason } : {},
+        });
         return res.status(200).json({ message: decision === "approved" ? "Product approved." : "Product rejected.", product: { ...result, _id: String(result._id) } });
     } catch (err) {
         console.error("Failed to review product:", err);
@@ -837,6 +855,16 @@ app.get("/admin/users", requireAdminId, async (_req, res) => {
     }
 });
 
+app.get("/admin/activity", requireAdminId, async (_req, res) => {
+    try {
+        const events = await adminActivityLogs.find({}).sort({ createdAt: -1 }).limit(250).toArray();
+        return res.status(200).json({ events: events.map((event) => ({ ...event, _id: String(event._id) })) });
+    } catch (err) {
+        console.error("Failed to fetch admin activity:", err);
+        return res.status(500).json({ message: "Failed to load admin activity." });
+    }
+});
+
 app.patch("/admin/users/:userId", requireAdminId, async (req, res) => {
     const userId = req.params.userId?.trim();
     const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
@@ -874,6 +902,14 @@ app.patch("/admin/users/:userId", requireAdminId, async (req, res) => {
             ...(emailChanged ? { emailVerified: false } : {}),
             updatedAt: new Date(),
         } });
+        if (existing.role !== role) {
+            await recordAdminActivity({
+                adminId: req.adminId,
+                action: "user_role_changed",
+                target: { id: existingId, name, email },
+                details: { fromRole: String(existing.role ?? "customer"), toRole: role },
+            });
+        }
         if (existing.role === "seller" && role !== "seller") {
             await sellerProducts.updateMany(
                 { sellerId: existingId, status: "active" },
@@ -928,6 +964,11 @@ app.delete("/admin/users/:userId", requireAdminId, async (req, res) => {
         ]);
         const result = await users.deleteOne(filter);
         if (!result.deletedCount) return res.status(404).json({ message: "User not found." });
+        await recordAdminActivity({
+            adminId: req.adminId,
+            action: "user_removed",
+            target: { id: targetId, name: String(target.name ?? "Unnamed user"), email: String(target.email ?? ""), role: String(target.role ?? "customer") },
+        });
         return res.status(200).json({ message: "User removed. Existing order records were kept for history." });
     } catch (err) {
         console.error("Failed to remove user:", err);
