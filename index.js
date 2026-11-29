@@ -8,6 +8,7 @@ const app = express();
 const port = process.env.PORT || 5000;
 
 app.use(cors());
+app.use("/admin/site-settings/homepage-hero/upload", express.json({ limit: "7mb" }));
 app.use(express.json());
 
 const client = new MongoClient(process.env.MONGODB_URL);
@@ -32,6 +33,7 @@ const customerOrders = database.collection("customerOrders");
 const productReviews = database.collection("productReviews");
 const customerAddresses = database.collection("customerAddresses");
 const customerSavedItems = database.collection("customerSavedItems");
+const siteSettings = database.collection("siteSettings");
 
 function requireCustomerId(req, res, next) {
     const customerId = req.get("x-customer-id")?.trim();
@@ -101,6 +103,81 @@ function nonEmptyStrings(values) {
 
 app.get("/", (_req, res) => {
     res.send("Hello World!");
+});
+
+app.get("/site-settings/homepage-hero", async (_req, res) => {
+    try {
+        const settings = await siteSettings.findOne({ _id: "homepage" }, { projection: { heroBannerImageUrl: 1 } });
+        return res.status(200).json({ imageUrl: typeof settings?.heroBannerImageUrl === "string" ? settings.heroBannerImageUrl : "" });
+    } catch (err) {
+        console.error("Failed to load homepage hero settings:", err);
+        return res.status(500).json({ message: "Failed to load homepage banner." });
+    }
+});
+
+app.patch("/admin/site-settings/homepage-hero", requireAdminId, async (req, res) => {
+    const imageUrl = typeof req.body?.imageUrl === "string" ? req.body.imageUrl.trim() : null;
+    if (imageUrl === null || imageUrl.length > 2000) return res.status(400).json({ message: "Enter an image URL under 2000 characters." });
+    if (imageUrl) {
+        try {
+            const parsed = new URL(imageUrl);
+            if (!["http:", "https:"].includes(parsed.protocol)) throw new Error("Unsupported protocol");
+        } catch {
+            return res.status(400).json({ message: "Enter a valid public image URL starting with http:// or https://." });
+        }
+    }
+    try {
+        await siteSettings.updateOne(
+            { _id: "homepage" },
+            { $set: { heroBannerImageUrl: imageUrl, updatedAt: new Date(), updatedBy: req.adminId } },
+            { upsert: true },
+        );
+        return res.status(200).json({ message: "Homepage banner saved.", imageUrl });
+    } catch (err) {
+        console.error("Failed to save homepage hero settings:", err);
+        return res.status(500).json({ message: "Failed to save homepage banner." });
+    }
+});
+
+app.post("/admin/site-settings/homepage-hero/upload", requireAdminId, async (req, res) => {
+    const apiKey = process.env.IMGBB_API_KEY;
+    const imageBase64 = typeof req.body?.imageBase64 === "string" ? req.body.imageBase64 : "";
+    const mimeType = typeof req.body?.mimeType === "string" ? req.body.mimeType.toLowerCase() : "";
+    const filename = typeof req.body?.filename === "string" ? req.body.filename.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 100) : "homepage-hero";
+    if (!apiKey) return res.status(503).json({ message: "Image upload is not configured on the server." });
+    if (!imageBase64 || imageBase64.length > 7 * 1024 * 1024 || !/^[A-Za-z0-9+/]+={0,2}$/.test(imageBase64)) {
+        return res.status(400).json({ message: "Choose an image smaller than 5 MB." });
+    }
+    if (!["image/jpeg", "image/png", "image/webp"].includes(mimeType)) return res.status(400).json({ message: "Use a JPG, PNG, or WebP image." });
+
+    const bytes = Buffer.from(imageBase64, "base64");
+    if (!bytes.length || bytes.length > 5 * 1024 * 1024) return res.status(400).json({ message: "Choose an image smaller than 5 MB." });
+    const isPng = bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    const isJpeg = bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    const isWebp = bytes.length >= 12 && bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP";
+    if (!(mimeType === "image/png" && isPng) && !(mimeType === "image/jpeg" && isJpeg) && !(mimeType === "image/webp" && isWebp)) {
+        return res.status(400).json({ message: "The selected file is not a valid image of that type." });
+    }
+
+    try {
+        const form = new FormData();
+        form.append("image", new Blob([bytes], { type: mimeType }), filename || "homepage-hero");
+        const response = await fetch(`https://api.imgbb.com/1/upload?key=${encodeURIComponent(apiKey)}`, {
+            method: "POST",
+            body: form,
+            signal: AbortSignal.timeout(25000),
+        });
+        const body = await response.json().catch(() => null);
+        const imageUrl = body?.success === true && typeof body?.data?.url === "string" ? body.data.url : "";
+        if (!response.ok || !imageUrl.startsWith("https://")) {
+            console.error("ImgBB upload failed with status:", response.status);
+            return res.status(502).json({ message: "Image upload failed. Please try again." });
+        }
+        return res.status(200).json({ message: "Image uploaded. Save the banner to publish it.", imageUrl });
+    } catch {
+        console.error("Homepage hero image upload failed.");
+        return res.status(502).json({ message: "Could not reach image storage. Please try again." });
+    }
 });
 
 // GET /products - Search and filter products for the storefront.
