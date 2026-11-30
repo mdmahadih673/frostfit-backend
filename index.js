@@ -15,7 +15,9 @@ app.use(cors());
 app.use("/admin/site-settings/homepage-hero/upload", express.json({ limit: "7mb" }));
 app.use(express.json({ verify: (req, _res, buffer) => { req.rawBody = Buffer.from(buffer); } }));
 
-const client = new MongoClient(process.env.MONGODB_URL);
+const mongoUrl = process.env.MONGODB_URL;
+if (!mongoUrl) throw new Error("MONGODB_URL is missing. Add it to the Vercel project Environment Variables.");
+const client = new MongoClient(mongoUrl, { serverSelectionTimeoutMS: 10000 });
 
 export async function connectToMongoDB() {
     try {
@@ -23,7 +25,8 @@ export async function connectToMongoDB() {
         console.log("You successfully connected to MongoDB!");
         return client;
     } catch (err) {
-        console.dir(err);
+        console.error("MongoDB connection failed during backend startup:", err);
+        throw err;
     }
 }
 
@@ -103,6 +106,10 @@ function requireCustomerId(req, res, next) {
 
 app.get("/api/privacy-policy", (_req, res) => {
     return res.status(200).json({ policy: privacyPolicy });
+});
+
+app.get("/", (_req, res) => {
+    return res.status(200).json({ service: "FrostFit backend", status: "ok" });
 });
 
 async function requireAdminId(req, res, next) {
@@ -2051,6 +2058,16 @@ app.delete("/api/orders/:orderId", requireCustomerId, async (req, res) => {
     }
 });
 
-app.listen(port, () => {
-    console.log(`Example app listening on port ${port}`);
+app.use((err, _req, res, next) => {
+    console.error("Unhandled backend request error:", err);
+    if (res.headersSent) return next(err);
+    return res.status(500).json({ message: "An unexpected backend error occurred." });
 });
+
+export default app;
+
+if (process.env.VERCEL !== "1") {
+    app.listen(port, () => {
+        console.log(`FrostFit backend listening on port ${port}`);
+    });
+}
