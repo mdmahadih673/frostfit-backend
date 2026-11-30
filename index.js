@@ -43,6 +43,42 @@ const sellerStoreSettings = database.collection("sellerStoreSettings");
 const sellerPayoutRequests = database.collection("sellerPayoutRequests");
 const sellerProductUpgrades = database.collection("sellerProductUpgrades");
 
+const privacyPolicy = {
+    slug: "privacy",
+    title: "Privacy policy",
+    eyebrow: "Legal · Privacy",
+    description: "This page explains what information FrostFit uses to run accounts, orders, and seller tools, and the choices available to you.",
+    sections: [
+        {
+            label: "01 / Information you provide",
+            title: "Account and profile details",
+            body: ["When you create or update an account, FrostFit may store your name, email address, phone number, profile image URL, and account role.", "If you shop, we use delivery details you provide, saved items, order contents, order status, and product reviews. Sellers may also provide store details, product listings, inventory, order updates, and payout requests."],
+        },
+        {
+            label: "02 / How information is used",
+            title: "Running FrostFit",
+            points: ["Create and secure your account and dashboard session.", "Save delivery addresses and items, place orders, and show order or tracking updates.", "Let sellers fulfill orders containing their products and respond to related requests.", "Review product listings and customer feedback, and operate seller and admin tools."],
+        },
+        {
+            label: "03 / Payments and service providers",
+            title: "Information shared to provide a service",
+            body: ["When a seller buys the one-time product-limit upgrade, Stripe processes the checkout. FrostFit stores the seller reference, amount, currency, payment date, and Stripe payment references. FrostFit does not store full card numbers or security codes.", "A seller can see the customer and delivery details needed to fulfill an order containing that seller’s products. FrostFit administrators can access account, order, and listing information to manage the platform and help with requests.", "FrostFit uses database, authentication, hosting, and payment providers to run the service. Admin-uploaded homepage banner images are stored by ImgBB. Those providers process information needed for their service."],
+        },
+        {
+            label: "04 / Cookies and security",
+            title: "Keeping your account signed in",
+            body: ["FrostFit uses essential session cookies to keep you signed in and protect account pages. Keep your password private, sign out on shared devices, and contact us if you think someone else accessed your account.", "We use access controls and practical safeguards to protect stored information. No internet service can promise that every transmission or storage system is completely secure."],
+        },
+        {
+            label: "05 / Your choices",
+            title: "Review, update, or ask us to remove information",
+            body: ["You can review and update available profile details and delivery addresses from your account. To ask about a copy or removal of other account information, contact FrostFit using the email below.", "Some order, payment, or security records may need to remain available to complete transactions, resolve requests, or keep the platform secure."],
+        },
+    ],
+    note: "This policy describes the current FrostFit app features. If the features or data practices change, this page should be updated to match.",
+    emailLabel: "Email FrostFit about privacy",
+};
+
 const stripeSecretKey = process.env.STRIPE_SECRET_KEY || process.env.STRIP_SECRET_KEY;
 const stripe = stripeSecretKey ? new Stripe(stripeSecretKey) : null;
 const defaultSellerProductPlan = { _id: "sellerProductPlan", freeProductLimit: 5, upgradeAmount: 500, currency: "bdt" };
@@ -64,6 +100,10 @@ function requireCustomerId(req, res, next) {
     req.customerId = customerId;
     return next();
 }
+
+app.get("/api/privacy-policy", (_req, res) => {
+    return res.status(200).json({ policy: privacyPolicy });
+});
 
 async function requireAdminId(req, res, next) {
     const adminId = req.get("x-admin-id")?.trim();
