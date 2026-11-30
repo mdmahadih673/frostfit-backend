@@ -260,6 +260,9 @@ app.patch("/admin/site-settings/homepage-hero", requireAdminId, async (req, res)
         try {
             const parsed = new URL(imageUrl);
             if (!["http:", "https:"].includes(parsed.protocol)) throw new Error("Unsupported protocol");
+            if (["ibb.co", "www.ibb.co", "imgbb.com", "www.imgbb.com"].includes(parsed.hostname.toLowerCase())) {
+                return res.status(400).json({ message: "Use the direct image URL from ImgBB (usually i.ibb.co), not its share page link." });
+            }
         } catch {
             return res.status(400).json({ message: "Each slide needs a valid public image URL." });
         }
